@@ -203,18 +203,19 @@ impl DataMap {
             if i == 0 {
                 debug!("serialized bytes len to reload {:?}", serialized_len);
             }
-            let mut v_serialized = vec![0; serialized_len];
-            v_serialized.copy_from_slice(
-                &mapped_slice[current_mmap_addr..current_mmap_addr + serialized_len],
-            );
+            // dump_point (hnswio) writes exactly dimension * size_of::<T>() bytes per vector. Any other length is
+            // a corrupt file: refuse it rather than read past the record.
+            let expected_len = dimension * std::mem::size_of::<T>();
+            if serialized_len != expected_len {
+                error!(
+                    "Data file record {} has length {}, expected {} for dimension {}",
+                    i, serialized_len, expected_len, dimension
+                );
+                return Err(String::from(
+                    "data file record length does not match dimension",
+                ));
+            }
             current_mmap_addr += serialized_len;
-            let slice_t =
-                unsafe { std::slice::from_raw_parts(v_serialized.as_ptr() as *const T, dimension) };
-            trace!(
-                "Deserialized v : {:?} address : {:?} ",
-                slice_t,
-                v_serialized.as_ptr() as *const T
-            );
         } // end of for on record
         //
         debug!("End of DataMap::from_hnsw.");
@@ -450,6 +451,49 @@ mod tests {
         // rm files generated!
         let _ = std::fs::remove_file("mmap_order_test.hnsw.data");
         let _ = std::fs::remove_file("mmap_order_test.hnsw.graph");
+    }
+
+    /// Each record of the data file carries the length of its vector, which must be dimension * size_of::<T>()
+    /// (see `dump_point` in hnswio). A corrupt length must be refused with an error: a short one let the
+    /// loader read past the vector, a long one shifted every later record out of alignment.
+    #[test]
+    fn test_from_hnswdump_rejects_record_with_wrong_serialized_length() {
+        let nb_data = 20;
+        let dimension = 11;
+        let hnsw = Hnsw::<f32, DistL1>::new(10, nb_data, 16, 25, DistL1 {});
+        for i in 0..nb_data {
+            let v: Vec<f32> = (0..dimension).map(|k| (i * dimension + k) as f32).collect();
+            hnsw.insert((&v, i));
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let fname = "corrupt_record_length_test";
+        hnsw.file_dump(directory.path(), fname).unwrap();
+        let data_path = directory.path().join(format!("{fname}.hnsw.data"));
+        let pristine = std::fs::read(&data_path).unwrap();
+        // layout: magic u32, dimension usize, then the first record: magic u32, data id u64, length u64
+        let length_offset = 2 * std::mem::size_of::<u32>()
+            + std::mem::size_of::<usize>()
+            + std::mem::size_of::<u64>();
+        let good_length = dimension * std::mem::size_of::<f32>();
+        assert_eq!(
+            u64::from_ne_bytes(
+                pristine[length_offset..length_offset + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            good_length as u64
+        );
+        for bad_length in [good_length - 4, good_length + 4] {
+            let mut corrupt = pristine.clone();
+            corrupt[length_offset..length_offset + 8]
+                .copy_from_slice(&(bad_length as u64).to_ne_bytes());
+            std::fs::write(&data_path, &corrupt).unwrap();
+            let loaded = DataMap::from_hnswdump::<f32>(directory.path(), fname);
+            assert!(
+                loaded.is_err(),
+                "record length {bad_length} accepted for dimension {dimension}"
+            );
+        }
     }
     //
 } // end of mod tests
