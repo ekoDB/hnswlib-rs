@@ -2243,7 +2243,7 @@ mod tests {
     }
 
     /// A point whose level is above 0 must still be linked on layer 0, as every point is on each layer up to
-    /// its level. With max_nb_connection = 2 half the points land above layer 0, so two-point indexes often
+    /// its level. With max_nb_connection = 2 half the points land above layer 0, so small indexes often
     /// start with only upper-level points; the second insert then found layer 0 empty and stayed unlinked.
     #[test]
     fn test_upper_level_points_are_linked_on_layer_zero() {
