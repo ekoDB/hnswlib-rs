@@ -1000,9 +1000,10 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         // we will store positive distances in this one
         let mut return_points = BinaryHeap::<Arc<PointWithOrder<T>>>::with_capacity(skiplist_size);
         //
-        // A point of level k belongs to every layer 0..=k (layer 0 holds all points), so a layer is empty only
-        // when no point has a level of at least `layer`. Checking only the points whose top level is `layer`
-        // would skip layer 0 while the graph holds only upper-level points, leaving them unlinked on layer 0.
+        // A point of level k is linked on layers 0..=k but stored only in points_by_layer[k]. The points linked
+        // on a layer are therefore every point whose level is at least that layer, so the layer is empty only
+        // when no such point exists. Checking only points_by_layer[layer] would skip layer 0 while the graph
+        // holds only upper-level points, leaving them unlinked on layer 0.
         if self.layer_indexed_points.points_by_layer.read()[layer as usize..]
             .iter()
             .all(|points| points.is_empty())
@@ -2241,9 +2242,9 @@ mod tests {
         );
     }
 
-    /// Points whose level is above 0 must still be linked on layer 0, which holds every point. With
-    /// max_nb_connection = 2 half the points land above layer 0, so two-point indexes often start with
-    /// only upper-level points; the second insert then found layer 0 empty and stayed unlinked.
+    /// A point whose level is above 0 must still be linked on layer 0, as every point is on each layer up to
+    /// its level. With max_nb_connection = 2 half the points land above layer 0, so two-point indexes often
+    /// start with only upper-level points; the second insert then found layer 0 empty and stayed unlinked.
     #[test]
     fn test_upper_level_points_are_linked_on_layer_zero() {
         for trial in 0..200 {
