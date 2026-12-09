@@ -120,7 +120,7 @@ Some examples are taken from the [ann-benchmarks site](https://github.com/erikbe
 and recall rates and request/s are given in comments in the examples files for some input parameters.
 The annhdf5 module implements reading the standardized data files
 of the [ann-benchmarks site](https://github.com/erikbern/ann-benchmarks),
-just download the necessary benchmark data files and modify path in sources accordingly.
+just download the necessary benchmark data files into one folder and set `ANN_DATA_DIR` to that folder (default `./data`).
 Then run: cargo build --release --features="simdeez_f" --examples .  
 It is possible in these examples to change from parallel searches to serial searches to check for speeds
 or modify parameters to see the impact on performance.

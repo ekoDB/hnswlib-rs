@@ -516,7 +516,7 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
             // recall that range are right extremeity excluded
             // compute fraction of points going into layer i and do expected memory reservation
             let s = 1. / (max_nb_connection as f64).ln();
-            let frac = (-(i as f64) / s).exp() - (-((i + 1) as f64) / s);
+            let frac = (-(i as f64) / s).exp() - (-((i + 1) as f64) / s).exp();
             let expected_size = ((frac * max_elements as f64).round()) as usize;
             points_by_layer.push(Vec::with_capacity(expected_size));
         }
@@ -559,7 +559,7 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
     /// real insertion of point in point indexation
     // generate a new Point/ArcPoint (with neigbourhood info empty) and store it in global table
     // The function is called by Hnsw insert method
-    fn generate_new_point(&self, data: &[T], origin_id: usize) -> (Arc<Point<'b, T>>, usize) {
+    fn generate_new_point(&self, data: &[T], origin_id: usize) -> Arc<Point<'b, T>> {
         // get a write lock at the beginning of the function
         let level = self.layer_g.generate();
         let new_point;
@@ -575,18 +575,16 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
             points_by_layer_ref[p_id.0 as usize].push(Arc::clone(&new_point));
         } // close write lock on points_by_layer
         //
-        let nb_point;
         {
             let mut lock_nb_point = self.nb_point.write();
             *lock_nb_point += 1;
-            nb_point = *lock_nb_point;
-            if nb_point % 50000 == 0 {
-                println!(" setting number of points {:?} ", nb_point);
+            if lock_nb_point.is_multiple_of(50000) {
+                log::info!(" setting number of points {:?} ", *lock_nb_point);
             }
         }
         trace!(" setting number of points {:?} ", *self.nb_point);
         // Now possibly this is a point on a new layer that will have no neighbours in its layer
-        (Arc::clone(&new_point), nb_point)
+        Arc::clone(&new_point)
     } // end of insert
 
     /// check if entry_point is modified.
@@ -1002,7 +1000,14 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         // we will store positive distances in this one
         let mut return_points = BinaryHeap::<Arc<PointWithOrder<T>>>::with_capacity(skiplist_size);
         //
-        if self.layer_indexed_points.points_by_layer.read()[layer as usize].is_empty() {
+        // A point of level k is linked on layers 0..=k but stored only in points_by_layer[k]. The points linked
+        // on a layer are therefore every point whose level is at least that layer, so the layer is empty only
+        // when no such point exists. Checking only points_by_layer[layer] would skip layer 0 while the graph
+        // holds only upper-level points, leaving them unlinked on layer 0.
+        if self.layer_indexed_points.points_by_layer.read()[layer as usize..]
+            .iter()
+            .all(|points| points.is_empty())
+        {
             // at the beginning we can have nothing in layer
             trace!("search layer {:?}, empty layer", layer);
             return return_points;
@@ -1155,7 +1160,7 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         let (data, origin_id) = data_with_id;
         let keep_pruned = self.keep_pruned;
         // insert in indexation and get point_id adn generate a new entry_point if necessary
-        let (new_point, point_rank) = self
+        let new_point = self
             .layer_indexed_points
             .generate_new_point(data, origin_id);
         trace!("Hnsw insert generated new point {:?} ", new_point.p_id);
@@ -1169,19 +1174,25 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
             // I open a read lock on an option
             if let Some(arc_point) = self.layer_indexed_points.entry_point.read().as_ref() {
                 enter_point_copy = Some(Arc::clone(arc_point));
-                if point_rank == 1 {
-                    debug!(
-                        "Hnsw  stored first point , direct return  {:?} ",
-                        new_point.p_id
-                    );
-                    return;
-                }
                 max_level_observed = enter_point_copy.as_ref().unwrap().p_id.0;
             }
         }
         if enter_point_copy.is_none() {
-            self.layer_indexed_points.check_entry_point(&new_point);
-            return;
+            // Several inserts can read an empty index at once. Deciding under the entry point's write lock makes
+            // exactly one of them the entry point, with nothing to link to yet. Every other insert links into
+            // whichever point holds the entry point, so no point is left without neighbours.
+            let mut entry_point_ref = self.layer_indexed_points.entry_point.write();
+            if let Some(arc_point) = entry_point_ref.as_ref() {
+                enter_point_copy = Some(Arc::clone(arc_point));
+                max_level_observed = arc_point.p_id.0;
+            } else {
+                *entry_point_ref = Some(Arc::clone(&new_point));
+                self.layer_indexed_points
+                    .max_level_observed
+                    .store(level, AtomicOrdering::Release);
+                debug!("Hnsw  , inserting first entry point {:?} ", new_point.p_id);
+                return;
+            }
         }
         let mut dist_to_entry = self
             .dist_f
@@ -1360,7 +1371,10 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         );
         let level = new_point.p_id.0;
         for l in (0..level + 1).rev() {
-            for q in &new_point.neighbours.read()[l as usize] {
+            // Copy the list out before write-locking any neighbour. Holding new_point's read lock across that loop
+            // closes an ABBA cycle with a concurrent insert that holds a neighbour and waits on new_point.
+            let neighbours_l = new_point.neighbours.read()[l as usize].clone();
+            for q in &neighbours_l {
                 if new_point.p_id != q.point_ref.p_id {
                     // as new point is in global table, do not loop and deadlock!!
                     let q_point = &q.point_ref;
@@ -2117,6 +2131,172 @@ mod tests {
             hnsw.insert((&[1.0, 0.0, 0.0, 0.0], 0));
             let result = hnsw.search(&[1.0, 0.0, 0.0, 0.0], 2, 10);
             assert_eq!(result, vec![Neighbour::new(0, 0.0, PointId(0, 0))]);
+        }
+    }
+
+    /// Layer i holds the fraction exp(-i/s) - exp(-(i+1)/s) of the points, with s = 1/ln(M), which is
+    /// M^-i * (1 - 1/M). A missing `.exp()` on the second term made layer 0 reserve (1 + ln M) times
+    /// max_elements.
+    #[test]
+    fn test_layer_capacity_matches_level_probability() {
+        let max_nb_connection = 16usize;
+        let max_layer = 8usize;
+        let max_elements = 10_000usize;
+        let indexation: PointIndexation<f32> =
+            PointIndexation::new(max_nb_connection, max_layer, max_elements);
+        let m = max_nb_connection as f64;
+        let points_by_layer = indexation.points_by_layer.read();
+        assert_eq!(points_by_layer.len(), max_layer);
+        for (i, layer) in points_by_layer.iter().enumerate() {
+            let frac = m.powi(-(i as i32)) * (1.0 - 1.0 / m);
+            let expected = (frac * max_elements as f64).round() as usize;
+            let capacity = layer.capacity();
+            assert!(
+                capacity <= max_elements,
+                "layer {i} reserves {capacity} slots, more than max_elements {max_elements}"
+            );
+            assert_eq!(capacity, expected, "layer {i} reservation");
+        }
+    }
+
+    /// `parallel_insert` of tightly clustered points used to deadlock: `reverse_update_neighborhood_simple`
+    /// held the new point's neighbour read lock across its loop while write-locking each neighbour,
+    /// and two concurrent inserts that selected each other closed an ABBA cycle. The workload runs on
+    /// a worker thread so a regression fails this test at the deadline rather than hanging the suite.
+    #[test]
+    fn test_parallel_insert_clustered_points_does_not_deadlock() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+        const ROUNDS: usize = 4;
+        const NB_POINTS: usize = 1024;
+        let (done_tx, done_rx) = channel::<()>();
+        std::thread::spawn(move || {
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+            };
+            for _ in 0..ROUNDS {
+                let hnsw =
+                    Hnsw::<f32, dist::DistCosine>::new(2, NB_POINTS, 16, 32, dist::DistCosine {});
+                // clusters of 32 nearly identical points, so concurrent inserts select each other
+                let mut data: Vec<Vec<f32>> = Vec::with_capacity(NB_POINTS);
+                while data.len() < NB_POINTS {
+                    let centre: Vec<f32> = (0..8).map(|_| next()).collect();
+                    for _ in 0..32 {
+                        data.push(centre.iter().map(|c| c + next() * 1e-1).collect());
+                    }
+                }
+                let items: Vec<(&Vec<f32>, usize)> = data.iter().zip(0..).collect();
+                hnsw.parallel_insert(&items);
+                assert_eq!(hnsw.get_nb_point(), NB_POINTS);
+            }
+            // the receiver may already have given up at the deadline, so a failed send is not an error here
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("parallel_insert did not finish: deadlock"),
+            Err(RecvTimeoutError::Disconnected) => panic!("parallel_insert worker panicked"),
+        }
+    }
+
+    /// The lock discipline behind the ABBA deadlock, checked without relying on timing luck: while
+    /// `reverse_update_neighborhood_simple` waits for a neighbour's write lock, it must not still hold the new
+    /// point's neighbour read lock, because a concurrent insert holding that neighbour and waiting on the new
+    /// point closes the cycle.
+    #[test]
+    fn test_reverse_update_releases_new_point_lock_before_neighbour_write() {
+        let hnsw = Hnsw::<f32, dist::DistL2>::new(8, 16, 8, 32, dist::DistL2 {});
+        hnsw.insert((&[0.0, 0.0][..], 0));
+        hnsw.insert((&[0.1, 0.0][..], 1));
+        let (a, b) = {
+            let points_by_layer = hnsw.layer_indexed_points.points_by_layer.read();
+            let all: Vec<Arc<Point<f32>>> = points_by_layer.iter().flatten().cloned().collect();
+            let a = all.iter().find(|p| p.get_origin_id() == 0).unwrap().clone();
+            let b = all.iter().find(|p| p.get_origin_id() == 1).unwrap().clone();
+            (a, b)
+        };
+        // b was linked to a, the only other point, so a is in b's layer-0 neighbours
+        assert!(
+            b.neighbours.read()[0]
+                .iter()
+                .any(|n| n.point_ref.p_id == a.p_id)
+        );
+        // hold a's write lock, as a concurrent insert that has a in its neighbour list would
+        let a_guard = a.neighbours.write();
+        let b_free_while_waiting = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| hnsw.reverse_update_neighborhood_simple(Arc::clone(&b)));
+            // give the worker time to reach the write lock on a
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let b_free = b.neighbours.try_write().is_some();
+            drop(a_guard);
+            worker.join().unwrap();
+            b_free
+        });
+        assert!(
+            b_free_while_waiting,
+            "reverse update held the new point's neighbour lock while waiting on a neighbour: ABBA deadlock"
+        );
+    }
+
+    /// A point whose level is above 0 must still be linked on layer 0, as every point is on each layer up to
+    /// its level. With max_nb_connection = 2 half the points land above layer 0, so small indexes often
+    /// start with only upper-level points; the second insert then found layer 0 empty and stayed unlinked.
+    #[test]
+    fn test_upper_level_points_are_linked_on_layer_zero() {
+        for trial in 0..200 {
+            let hnsw = Hnsw::<f32, dist::DistL2>::new(2, 16, 16, 8, dist::DistL2 {});
+            for i in 0..3 {
+                hnsw.insert((&[i as f32, trial as f32][..], i));
+            }
+            let points_by_layer = hnsw.layer_indexed_points.points_by_layer.read();
+            for point in points_by_layer.iter().flatten() {
+                assert!(
+                    !point.neighbours.read()[0].is_empty(),
+                    "trial {trial}: point {:?} has no layer-0 neighbour",
+                    point.p_id
+                );
+            }
+        }
+    }
+
+    /// Racing first inserts into an empty index must all be linked. Before the fix, an insert that read
+    /// an empty index and then lost the entry-point race returned without linking, so its point stayed in
+    /// the table with no neighbour on layer 0. Reverting the entry-point decision makes this fail.
+    #[test]
+    fn test_concurrent_first_inserts_link_every_point() {
+        const THREADS: usize = 32;
+        const TRIALS: usize = 1000;
+        for trial in 0..TRIALS {
+            let hnsw = Hnsw::<f32, dist::DistL2>::new(8, 64, 8, 32, dist::DistL2 {});
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let hnsw = &hnsw;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let v = vec![t as f32, trial as f32, 1.0, 0.5];
+                        barrier.wait();
+                        hnsw.insert((v.as_slice(), t));
+                    });
+                }
+            });
+            let points_by_layer = hnsw.layer_indexed_points.points_by_layer.read();
+            let mut nb_points = 0;
+            for layer in points_by_layer.iter() {
+                for point in layer {
+                    nb_points += 1;
+                    assert!(
+                        !point.neighbours.read()[0].is_empty(),
+                        "trial {trial}: point {:?} was left unlinked",
+                        point.p_id
+                    );
+                }
+            }
+            assert_eq!(nb_points, THREADS, "trial {trial}: point count");
         }
     }
 } // end of module test

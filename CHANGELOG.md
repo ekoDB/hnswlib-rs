@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-09
+
+### Fixed
+
+- **`parallel_insert` no longer deadlocks on clustered points.** The reverse update held the new point's neighbour read lock while write-locking each neighbour, so two concurrent inserts that selected each other closed an ABBA cycle. The neighbour list is now copied out before any write lock is taken (upstream `95f9023`). Regression test: `test_reverse_update_releases_new_point_lock_before_neighbour_write`.
+- **Points are linked on layer 0 when the graph holds only upper-level points.** A point is linked on every layer up to its level, but the layer search treated a layer as empty unless a point had that layer as its top level. A graph of only upper-level points then left a new point without a neighbour on layer 0. A layer is now empty only when no point has a level at least that high. Regression test: `test_upper_level_points_are_linked_on_layer_zero`.
+- **Racing first inserts all link into the graph.** Inserts that read an empty index at once returned without linking, so a point could be left unreachable (upstream `3d58a66` and `3669dc6` removed the early returns). The entry point is now decided under its write lock: one insert becomes the entry point, and every other insert links into whichever point holds it. Regression test: `test_concurrent_first_inserts_link_every_point`.
+- **Layer capacity reservation follows the level probability.** The layer-0 term of `PointIndexation::new` was missing `.exp()`, so layer 0 reserved about `(1 + ln M)` times `max_elements` slots (upstream `933dcc5`). Regression test: `test_layer_capacity_matches_level_probability`.
+- **A data file record with the wrong length is refused.** `DataMap` now returns an error when a record's vector length is not `dimension * size_of::<T>()`; before, a corrupt length could read past the record or shift every later one out of alignment. The copy and unsafe slice it built for each vector fed only a trace line, so they are gone. Regression test: `test_from_hnswdump_rejects_record_with_wrong_serialized_length`.
+- **The ANN example programs read their datasets from `ANN_DATA_DIR`.** They hard-coded a developer's home-directory path, which the public-tree check refuses. The default is now `./data`. Closes #15.
+
+### Changed
+
+- **The node-count progress message uses `log::info!` instead of `println!`** (upstream `e6ab546`).
+
 ## [0.5.1] - 2026-10-25
 
 ### Added
