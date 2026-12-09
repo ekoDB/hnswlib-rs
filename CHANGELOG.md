@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 - **Racing first inserts all link into the graph.** Inserts that read an empty index at once returned without linking, so a point could be left unreachable (upstream `3d58a66` and `3669dc6` removed the early returns). The entry point is now decided under its write lock: one insert becomes the entry point, and every other insert links into whichever point holds it. Regression test: `test_concurrent_first_inserts_link_every_point`.
 - **Layer capacity reservation follows the level probability.** The layer-0 term of `PointIndexation::new` was missing `.exp()`, so layer 0 reserved about `(1 + ln M)` times `max_elements` slots (upstream `933dcc5`). Regression test: `test_layer_capacity_matches_level_probability`.
 - **A data file record with the wrong length is refused.** `DataMap` now returns an error when a record's vector length is not `dimension * size_of::<T>()`; before, a corrupt length could read past the record or shift every later one out of alignment. The copy and unsafe slice it built for each vector fed only a trace line, so they are gone. Regression test: `test_from_hnswdump_rejects_record_with_wrong_serialized_length`.
+- **The ANN example programs read their datasets from `ANN_DATA_DIR`.** They hard-coded a developer's home-directory path, which the public-tree check refuses. The default is now `./data`. Closes #15.
 
 ### Changed
 
