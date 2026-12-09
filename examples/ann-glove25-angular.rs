@@ -70,7 +70,9 @@ pub fn main() {
     let _ = env_logger::builder().is_test(true).try_init();
     let parallel = true;
     //
-    let fname = String::from("/home/jpboth/Data/ANN/glove-25-angular.hdf5");
+    // Folder holding the HDF5 datasets: set ANN_DATA_DIR, default ./data.
+    let dataset_dir = std::env::var("ANN_DATA_DIR").unwrap_or_else(|_| String::from("data"));
+    let fname = format!("{dataset_dir}/glove-25-angular.hdf5");
     println!("\n\n test_load_hdf5 {:?}", fname);
     // now recall that data are stored in row order.
     let mut anndata = annhdf5::AnnBenchmarkData::new(fname).unwrap();
