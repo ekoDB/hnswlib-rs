@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-09
+
 ### Fixed
 
 - **`parallel_insert` no longer deadlocks on clustered points.** The reverse update held the new point's neighbour read lock while write-locking each neighbour, so two concurrent inserts that selected each other closed an ABBA cycle. The neighbour list is now copied out before any write lock is taken (upstream `95f9023`). Regression test: `test_reverse_update_releases_new_point_lock_before_neighbour_write`.
